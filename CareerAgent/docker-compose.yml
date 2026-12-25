@@ -17,6 +17,7 @@ services:
     environment:
       <<: *database
       POSTGRES_HOST: db
+      SECRET_KEY: ${SECRET_KEY:?Set SECRET_KEY in .env}
     depends_on:
       db:
         condition: service_healthy

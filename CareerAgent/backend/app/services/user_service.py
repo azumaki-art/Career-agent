@@ -1,4 +1,5 @@
 import asyncio
+from uuid import UUID
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -7,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.security import hash_password, verify_password
 from app.models.user import User
 from app.schemas.user import UserCreate, UserLogin, UserResponse
+from app.services.token_service import InvalidAccessTokenError, decode_access_token
 
 
 class UserAlreadyExistsError(Exception):
@@ -39,6 +41,22 @@ async def authenticate_user(db: AsyncSession, login_data: UserLogin) -> User:
     if not login_user.is_active:
         raise UserInactiveError()
     return login_user
+
+
+async def resolve_current_user(db: AsyncSession, token: str) -> User:
+    """リクエストごとのセッションで、発行後の削除・無効化を確認する。"""
+    claims = decode_access_token(token)
+    try:
+        user_id = UUID(claims.sub)
+    except ValueError as error:
+        raise InvalidAccessTokenError("Invalid user ID") from error
+
+    user = await db.get(User, user_id)
+    if user is None:
+        raise InvalidAccessTokenError("User not found")
+    if not user.is_active:
+        raise InvalidAccessTokenError("User account is inactive")
+    return user
 
 
 def is_duplicate_email_error(error: IntegrityError) -> bool:
