@@ -21,18 +21,18 @@ def build_access_claims(
     now: datetime,
     ttl_minutes: int,
 ) -> AccessTokenClaims:
-    """認証済みユーザーの ID と、発行時刻・有効期限だけを含める。"""
+    """発行時点の版を含め、パスワード変更後に旧トークンを識別できるようにする。"""
     if ttl_minutes <= 0:
         raise ValueError("ttl_minutes must be greater than 0")
     if now.utcoffset() is None:
         raise ValueError("now must be timezone-aware")
-    if user.id is None:
-        raise ValueError("user must have a persisted ID")
+    if user.id is None or user.token_version is None:
+        raise ValueError("user must have a persisted ID and token version")
 
     iat = int(now.timestamp())
     # Unix 秒にそろえてから加算すると、夏時間の切り替えをまたいでも経過時間が一定になる。
     exp = iat + ttl_minutes * 60
-    return AccessTokenClaims(sub=str(user.id), iat=iat, exp=exp)
+    return AccessTokenClaims(sub=str(user.id), iat=iat, exp=exp, ver=user.token_version)
 
 
 def _signing_key() -> bytes:
@@ -56,7 +56,7 @@ def decode_access_token(token: str) -> AccessTokenClaims:
             token,
             _signing_key(),
             algorithms=[ALGORITHM],
-            options={"require": ["sub", "iat", "exp"]},
+            options={"require": ["sub", "iat", "exp", "ver"]},
         )
         return AccessTokenClaims.model_validate(payload)
     except (jwt.InvalidTokenError, ValidationError) as error:

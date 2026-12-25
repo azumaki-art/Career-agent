@@ -1,6 +1,6 @@
 # CareerAgent 開発環境
 
-M3-1 のユーザー登録、ログイン、JWT 発行と検証、本人情報の取得までを対象とする。
+M3-1 のユーザー登録、ログイン、JWT 発行と検証、本人情報の取得、パスワード変更までを対象とする。
 
 ## 登録処理を読む
 
@@ -14,10 +14,16 @@ M3-1 のユーザー登録、ログイン、JWT 発行と検証、本人情報�
 1. `backend/app/schemas/user.py` の `UserLogin` はメールアドレスとパスワードを受け取る。`UserCreate` はこのクラスを継承して表示名を追加する。
 2. `backend/app/services/user_service.py` の `authenticate_user` は、登録済みのハッシュ値または `None` を検証関数に渡す。認証情報が正しいときだけアカウントの状態を判定する。
 3. `backend/tests/test_authentication.py` で、有効・無効・未登録・DB 障害の各ケースを確認できる。
-4. `backend/app/services/token_service.py` の `build_access_claims` に発行時刻と有効期間を渡す。署名するのはユーザー ID、発行時刻、有効期限の3項目。既定の有効期間は30分。
+4. `backend/app/services/token_service.py` の `build_access_claims` に発行時刻と有効期間を渡す。署名するのはユーザー ID、発行時刻、有効期限、認証情報の版番号（`ver`）の4項目。既定の有効期間は30分。
 5. `backend/tests/test_tokens.py` と `backend/tests/test_login_api.py` で、時刻の固定、署名の検証、ログイン成功時と失敗時の応答を確認できる。
 6. `backend/app/api/deps.py` の `get_current_user` が Bearer トークンを受け取り、`resolve_current_user` に渡す。認証に失敗した場合は 401 に統一し、DB 障害はサーバー側で扱う。
 7. `GET /api/v1/auth/me` はリクエストごとに新しいセッションで本人の状態を確認する。登録後にユーザーを無効化・削除すると、有効期限内のトークンも拒否される。
+
+## パスワード変更と再ログイン
+
+認証済みの `POST /api/v1/auth/password` に `current_password` と `new_password` を JSON で渡す。成功時は本文なしの 204。現在のパスワードが間違っている場合や、同じ値への変更は 400。変更に成功したら全端末で再ログインする。
+
+`0002_token_version` で既存ユーザーの `users.token_version` を 1 に初期化する。移行前の JWT には `ver` がないため、更新時にも再ログインが必要。パスワード変更時はハッシュと版番号を一緒に更新し、変更前の JWT は次の認証で 401 になる。保存が失敗すると両方とも元に戻る。
 
 ## テスト
 
@@ -42,7 +48,7 @@ Windows の Docker Desktop で Linux コンテナを起動し、WorkResearch 直
 
 このコマンドはローカルの `desktop-linux` に新しい `careeragent-check-*` コンテナを1つ作り、`pgvector/pgvector:pg16` を使う。DB の保存先は一時メモリ領域で、既存のボリュームと開発用の `.env` は使わない。ホスト側の接続先は `127.0.0.1` の自動割り当てポートに限定し、ホストの 5432 番には接続しない。
 
-Alembic の適用後、同じメールアドレスの登録を2件同時に進める。事前検索の完了を両方で待ち合わせ、201 と 409 が1件ずつ、保存件数が1件になることを確認する。続いてログイン、本人情報の取得、無効化後の 401 を確認する。終了時に今回作ったコンテナだけを停止し、Docker が自動削除する。最後に `PASS CareerAgent PostgreSQL check` が出れば成功。結果は `CareerAgent/postgres-check.log` に残る。
+Alembic の適用後、同じメールアドレスの登録を2件同時に進める。事前検索の完了を両方で待ち合わせ、201 と 409 が1件ずつ、保存件数が1件になることを確認する。続いてログイン、本人情報の取得、パスワード変更後の旧 JWT 拒否と再ログイン、無効化後の 401 を確認する。終了時に今回作ったコンテナだけを停止し、Docker が自動削除する。最後に `PASS CareerAgent PostgreSQL check` が出れば成功。結果は `CareerAgent/postgres-check.log` に残る。
 
 通常の Compose 環境でも DB のポートはホストに公開しない。バックエンドは `careeragent_default` 内の `db:5432` へ接続し、DB は専用ボリューム `careeragent_career_data` を使う。
 

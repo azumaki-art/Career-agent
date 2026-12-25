@@ -1,25 +1,35 @@
 from datetime import datetime
+from typing import Annotated
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, EmailStr, Field, field_validator
+
+
+def check_password_size(value: str) -> str:
+    if len(value.encode("utf-8")) > 72:
+        raise ValueError("パスワードはUTF-8で72バイト以内にしてください")
+    return value
+
+
+Password = Annotated[str, Field(min_length=1, repr=False), AfterValidator(check_password_size)]
+
+
+class PasswordChange(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    current_password: Password
+    new_password: Password
 
 
 class UserLogin(BaseModel):
     email: EmailStr
-    password: str = Field(min_length=1, repr=False)
+    password: Password
 
     @field_validator("email")
     @classmethod
     def normalize_email(cls, value: str) -> str:
         # CareerAgent ではメールアドレス全体の大文字・小文字を区別しない。
         return value.lower()
-
-    @field_validator("password")
-    @classmethod
-    def check_password_size(cls, value: str) -> str:
-        if len(value.encode("utf-8")) > 72:
-            raise ValueError("パスワードはUTF-8で72バイト以内にしてください")
-        return value
 
 
 class UserCreate(UserLogin):

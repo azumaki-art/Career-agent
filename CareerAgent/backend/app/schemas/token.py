@@ -4,13 +4,14 @@ from pydantic import BaseModel, ConfigDict, Field
 
 
 class AccessTokenClaims(BaseModel):
-    """アクセストークンの対象者と、Unix 秒で表した発行時刻・有効期限。"""
+    """対象者、発行時刻・有効期限（Unix 秒）、発行時点の認証情報の版。"""
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
     sub: str
     iat: int
     exp: int
+    ver: int = Field(default=1, ge=1)
 
 
 class TokenResponse(BaseModel):

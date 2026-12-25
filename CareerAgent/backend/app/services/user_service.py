@@ -2,12 +2,13 @@ import asyncio
 from uuid import UUID
 
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.exc import StaleDataError
 
 from app.core.security import hash_password, verify_password
 from app.models.user import User
-from app.schemas.user import UserCreate, UserLogin, UserResponse
+from app.schemas.user import PasswordChange, UserCreate, UserLogin, UserResponse
 from app.services.token_service import InvalidAccessTokenError, decode_access_token
 
 
@@ -20,6 +21,10 @@ class InvalidCredentialsError(Exception):
 
 
 class UserInactiveError(Exception):
+    pass
+
+
+class PasswordReuseError(Exception):
     pass
 
 
@@ -56,7 +61,29 @@ async def resolve_current_user(db: AsyncSession, token: str) -> User:
         raise InvalidAccessTokenError("User not found")
     if not user.is_active:
         raise InvalidAccessTokenError("User account is inactive")
+    if user.token_version != claims.ver:
+        raise InvalidAccessTokenError("Token is no longer current")
     return user
+
+
+async def change_password(db: AsyncSession, user: User, data: PasswordChange) -> None:
+    """認証時と同じセッションでパスワード変更と旧 JWT の失効を一緒に確定する。"""
+    if not await verify_password(data.current_password, user.password_hash):
+        raise InvalidCredentialsError()
+    if data.current_password == data.new_password:
+        raise PasswordReuseError()
+
+    user.password_hash = await asyncio.to_thread(hash_password, data.new_password)
+    user.token_version += 1
+    try:
+        await db.commit()
+    except StaleDataError as error:
+        await db.rollback()
+        # 別の変更が先に確定し、リクエストの認証時点の版が無効になった。
+        raise InvalidAccessTokenError() from error
+    except SQLAlchemyError:
+        await db.rollback()
+        raise
 
 
 def is_duplicate_email_error(error: IntegrityError) -> bool:

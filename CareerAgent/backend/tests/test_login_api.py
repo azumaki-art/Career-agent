@@ -2,6 +2,7 @@ import os
 import secrets
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
+from uuid import UUID
 
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import delete, update
@@ -11,7 +12,9 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.core.database import get_db
 from app.main import app
 from app.models.user import Base, User
-from app.services.token_service import decode_access_token
+from app.schemas.user import PasswordChange
+from app.services.token_service import InvalidAccessTokenError, decode_access_token
+from app.services.user_service import change_password
 
 
 class LoginTests(IsolatedAsyncioTestCase):
@@ -99,3 +102,66 @@ class LoginTests(IsolatedAsyncioTestCase):
         with patch("sqlalchemy.ext.asyncio.AsyncSession.get", side_effect=SQLAlchemyError()):
             with self.assertRaises(SQLAlchemyError):
                 await self.client.get("/api/v1/auth/me", headers=headers)
+
+    async def test_password_change_rejects_old_session_and_password(self):
+        headers = await self.auth_headers()
+        data = {"current_password": self.form["password"], "new_password": "NextPass-456!"}
+        changed = await self.client.post("/api/v1/auth/password", headers=headers, json=data)
+        self.assertEqual(changed.status_code, 204)
+        self.assertEqual(changed.content, b"")
+        self.assertEqual((await self.client.get("/api/v1/auth/me", headers=headers)).status_code, 401)
+        self.assertEqual((await self.login()).status_code, 401)
+        login = await self.login(password=data["new_password"])
+        self.assertEqual(login.status_code, 200)
+        token = login.json()["access_token"]
+        self.assertEqual(decode_access_token(token).ver, 2)
+        me = await self.client.get("/api/v1/auth/me", headers={"Authorization": "Bearer " + token})
+        self.assertEqual(me.status_code, 200)
+        self.assertEqual(me.json()["id"], self.user_id)
+
+    async def test_password_failure_does_not_change_session_or_credentials(self):
+        headers = await self.auth_headers()
+        old = self.form["password"]
+        url = "/api/v1/auth/password"
+        valid = {"current_password": old, "new_password": "NextPass-456!"}
+        self.assertEqual((await self.client.post(url, json=valid)).status_code, 401)
+        for current, new, status in [
+            ("wrong", "wrong", 400), (old, old, 400), (old, "あ" * 25, 422)
+        ]:
+            response = await self.client.post(url, headers=headers, json={
+                "current_password": current, "new_password": new
+            })
+            self.assertEqual(response.status_code, status)
+            self.assertNotIn(current, str(response.json()))
+            self.assertNotIn(new, str(response.json()))
+        self.assertEqual((await self.client.get("/api/v1/auth/me", headers=headers)).status_code, 200)
+        self.assertEqual((await self.login()).status_code, 200)
+
+    async def test_password_commit_failure_rolls_back_hash_and_version(self):
+        async with self.sessions() as db:
+            user = await db.get(User, UUID(self.user_id))
+            before = user.password_hash, user.token_version
+            change = PasswordChange(current_password=self.form["password"], new_password="Next123!")
+
+            async def fail_after_flush():
+                await db.flush()
+                raise SQLAlchemyError("Commit failed")
+
+            with patch.object(db, "commit", side_effect=fail_after_flush):
+                with self.assertRaises(SQLAlchemyError):
+                    await change_password(db, user, change)
+            self.assertFalse(db.in_transaction())
+        async with self.sessions() as db:
+            user = await db.get(User, UUID(self.user_id))
+            self.assertEqual((user.password_hash, user.token_version), before)
+
+    async def test_password_change_cannot_overwrite_a_newer_change(self):
+        async with self.sessions() as first, self.sessions() as second:
+            user1 = await first.get(User, UUID(self.user_id))
+            user2 = await second.get(User, UUID(self.user_id))
+            old = self.form["password"]
+            await change_password(first, user1, PasswordChange(current_password=old, new_password="Won1!"))
+            with self.assertRaises(InvalidAccessTokenError):
+                await change_password(second, user2, PasswordChange(current_password=old, new_password="Lost2!"))
+            self.assertFalse(second.in_transaction())
+        self.assertEqual((await self.login(password="Won1!")).status_code, 200)

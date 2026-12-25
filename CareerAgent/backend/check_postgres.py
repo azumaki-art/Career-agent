@@ -133,11 +133,28 @@ async def check_api(sessions):
         me = await client.get("/api/v1/auth/me", headers=headers)
         require(me.status_code == 200 and me.json()["id"] == uid, "Wrong current user")
         report("PASS login and GET /me: 200")
+
+        new_password = secrets.token_hex(20)
+        changed = await client.post("/api/v1/auth/password", headers=headers, json={
+            "current_password": form["password"], "new_password": new_password,
+        })
+        require(changed.status_code == 204, "Password change failed")
+        previous = await client.get("/api/v1/auth/me", headers=headers)
+        require(previous.status_code == 401, "Pre-change token was not rejected")
+        login = await client.post("/api/v1/auth/login", data={
+            "username": form["email"], "password": new_password,
+        })
+        require(login.status_code == 200, "Login after password change failed")
+        headers = {"Authorization": "Bearer " + login.json()["access_token"]}
+        me = await client.get("/api/v1/auth/me", headers=headers)
+        require(me.status_code == 200 and me.json()["id"] == uid, "New token was not accepted")
+        report("PASS password change: 204, previous token: 401, new token: 200")
+
         async with sessions.begin() as db:
             await db.execute(update(User).where(User.id == UUID(uid)).values(is_active=False))
         me = await client.get("/api/v1/auth/me", headers=headers)
         require(me.status_code == 401, "Disabled account was not rejected")
-        report("PASS disabled account with original token: 401")
+        report("PASS disabled account with previously valid token: 401")
 
 
 async def verify():

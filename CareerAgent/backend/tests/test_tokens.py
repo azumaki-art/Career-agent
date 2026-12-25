@@ -24,6 +24,7 @@ class ClaimsTests(TestCase):
             id=UUID("550e8400-e29b-41d4-a716-446655440000"),
             email="toki@example.com",
             password_hash="private",
+            token_version=3,
         )
 
     def test_fixed_time_and_public_claims(self):
@@ -35,6 +36,7 @@ class ClaimsTests(TestCase):
                     "sub": str(self.user.id),
                     "iat": 1_800_000_000,
                     "exp": expected_exp,
+                    "ver": 3,
                 })
 
     def test_same_instant_in_japan_and_utc(self):
@@ -70,15 +72,17 @@ class TokenTests(TestCase):
 
     def test_expired_token_or_missing_claim_is_rejected(self):
         for payload in [
-            {"sub": "example", "iat": 1, "exp": 100},
-            {"sub": "example", "iat": 1},
+            {"sub": "example", "iat": 1, "exp": 100, "ver": 1},
+            {"sub": "example", "iat": 1, "ver": 1},
+            {"sub": "example", "iat": 1, "exp": 4_000_000_000},
+            {"sub": "example", "iat": 1, "exp": 4_000_000_000, "ver": 0},
         ]:
             token = jwt.encode(payload, self.key, algorithm="HS256")
             with self.assertRaises(InvalidAccessTokenError):
                 decode_access_token(token)
 
     def test_different_signing_key_is_rejected(self):
-        token = create_access_token(User(id=UUID(int=1)))
+        token = create_access_token(User(id=UUID(int=1), token_version=1))
         with patch.dict(os.environ, SECRET_KEY=secrets.token_hex(32)):
             with self.assertRaises(InvalidAccessTokenError):
                 decode_access_token(token)
@@ -86,4 +90,4 @@ class TokenTests(TestCase):
     def test_no_default_signing_key(self):
         for key in ["", "short"]:
             with patch.dict(os.environ, SECRET_KEY=key), self.assertRaises(RuntimeError):
-                create_access_token(User(id=UUID(int=1)))
+                create_access_token(User(id=UUID(int=1), token_version=1))
