@@ -12,9 +12,9 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.core.database import get_db
 from app.main import app
 from app.models.user import Base, User
-from app.schemas.user import PasswordChange
+from app.schemas.user import DisplayNameUpdate, PasswordChange
 from app.services.token_service import InvalidAccessTokenError, decode_access_token
-from app.services.user_service import change_password
+from app.services.user_service import change_password, update_display_name
 
 
 class LoginTests(IsolatedAsyncioTestCase):
@@ -102,6 +102,87 @@ class LoginTests(IsolatedAsyncioTestCase):
         with patch("sqlalchemy.ext.asyncio.AsyncSession.get", side_effect=SQLAlchemyError()):
             with self.assertRaises(SQLAlchemyError):
                 await self.client.get("/api/v1/auth/me", headers=headers)
+
+    async def test_display_name_saved_and_same_token_still_works(self):
+        headers = await self.auth_headers()
+        url = "/api/v1/auth/me"
+        before = (await self.client.get(url, headers=headers)).json()
+        expected = {**before, "display_name": "山田 太郎"}
+        response = await self.client.patch(
+            url, headers=headers, json={"display_name": "　山田 太郎  "}
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), expected)
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+        self.assertEqual((await self.client.get(url, headers=headers)).json(), expected)
+        with patch("sqlalchemy.ext.asyncio.AsyncSession.commit") as commit:
+            repeated = await self.client.patch(
+                url, headers=headers, json={"display_name": " 山田 太郎 "}
+            )
+            self.assertEqual(repeated.json(), expected)
+            commit.assert_not_awaited()
+
+    async def test_display_name_guardrails(self):
+        headers = await self.auth_headers()
+        url = "/api/v1/auth/me"
+        missing = await self.client.patch(url, json={"display_name": "new"})
+        self.assertEqual(missing.status_code, 401)
+        for invalid in [
+            {}, {"display_name": None}, {"display_name": "  　"}, {"display_name": "名" * 101},
+            {"display_name": "a\x00b"}, {"display_name": "new", "token_version": 42},
+            {"display_name": "new", "id": str(UUID(int=2))},
+        ]:
+            with self.subTest(payload=invalid):
+                result = await self.client.patch(url, headers=headers, json=invalid)
+                self.assertEqual(result.status_code, 422)
+        self.assertEqual((await self.client.get(url, headers=headers)).json()["display_name"], "toki")
+        for size in (1, 100):
+            name = "名" * size
+            result = await self.client.patch(url, headers=headers, json={"display_name": f" {name} "})
+            self.assertEqual(result.status_code, 200)
+            self.assertEqual(result.json()["display_name"], name)
+
+    async def test_display_name_is_scoped_to_current_account(self):
+        other_id = UUID(int=2)
+        async with self.sessions.begin() as db:
+            db.add(User(id=other_id, email="other@example.com", password_hash="test",
+                        display_name="other"))
+        result = await self.client.patch(
+            "/api/v1/auth/me", headers=await self.auth_headers(), json={"display_name": "updated"}
+        )
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.json()["id"], self.user_id)
+        async with self.sessions() as db:
+            other = await db.get(User, other_id)
+            self.assertEqual(other.display_name, "other")
+
+    async def test_display_name_rollback_and_original_exception(self):
+        async with self.sessions() as db:
+            user = await db.get(User, UUID(self.user_id))
+            failure = SQLAlchemyError("commit failed")
+
+            async def fail_after_flush():
+                await db.flush()
+                raise failure
+
+            with patch.object(db, "commit", side_effect=fail_after_flush):
+                with self.assertRaises(SQLAlchemyError) as caught:
+                    await update_display_name(db, user, DisplayNameUpdate(display_name="new"))
+            self.assertIs(caught.exception, failure)
+            self.assertFalse(db.in_transaction())
+        async with self.sessions() as db:
+            self.assertEqual((await db.get(User, UUID(self.user_id))).display_name, "toki")
+
+    async def test_display_name_rejects_stale_authentication(self):
+        async with self.sessions() as db:
+            user = await db.get(User, UUID(self.user_id))
+            async with self.sessions.begin() as other:
+                await other.execute(update(User).where(User.id == UUID(self.user_id)).values(token_version=2))
+            with self.assertRaises(InvalidAccessTokenError):
+                await update_display_name(db, user, DisplayNameUpdate(display_name="stale"))
+            self.assertFalse(db.in_transaction())
+        async with self.sessions() as db:
+            self.assertEqual((await db.get(User, UUID(self.user_id))).display_name, "toki")
 
     async def test_password_change_rejects_old_session_and_password(self):
         headers = await self.auth_headers()

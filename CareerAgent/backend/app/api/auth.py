@@ -7,7 +7,7 @@ from app.api.deps import get_current_user
 from app.core.database import get_db
 from app.models.user import User
 from app.schemas.token import TokenResponse
-from app.schemas.user import PasswordChange, UserCreate, UserLogin, UserResponse
+from app.schemas.user import DisplayNameUpdate, PasswordChange, UserCreate, UserLogin, UserResponse
 from app.services.token_service import InvalidAccessTokenError, create_access_token
 from app.services.user_service import (
     InvalidCredentialsError,
@@ -17,6 +17,7 @@ from app.services.user_service import (
     authenticate_user,
     change_password,
     register_user,
+    update_display_name,
 )
 
 router = APIRouter(prefix="/auth")
@@ -57,6 +58,23 @@ async def me(response: Response, user: User = Depends(get_current_user)) -> User
     """認証された本人の公開項目だけを返す。"""
     response.headers["Cache-Control"] = "no-store"
     return UserResponse.model_validate(user)
+
+
+@router.patch("/me", response_model=UserResponse)
+async def edit_display_name(
+    data: DisplayNameUpdate,
+    response: Response,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> UserResponse:
+    """ログイン中の本人の表示名を更新する。"""
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return await update_display_name(db, user, data)
+    except InvalidAccessTokenError:
+        raise HTTPException(
+            401, "再度ログインしてください。", headers={"WWW-Authenticate": "Bearer"}
+        ) from None
 
 
 @router.post("/password", status_code=204)

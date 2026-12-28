@@ -134,6 +134,17 @@ async def check_api(sessions):
         require(me.status_code == 200 and me.json()["id"] == uid, "Wrong current user")
         report("PASS login and GET /me: 200")
 
+        for name in ("　山田 太郎  ", "山田 太郎"):
+            renamed = await client.patch(
+                "/api/v1/auth/me", headers=headers, json={"display_name": name}
+            )
+            require(renamed.status_code == 200 and renamed.json()["display_name"] == "山田 太郎",
+                    "Display name update failed")
+        me = await client.get("/api/v1/auth/me", headers=headers)
+        require(me.status_code == 200 and me.json()["id"] == uid
+                and me.json()["display_name"] == "山田 太郎", "Updated name not persisted")
+        report("PASS display name update and repeat with same token: 200")
+
         new_password = secrets.token_hex(20)
         changed = await client.post("/api/v1/auth/password", headers=headers, json={
             "current_password": form["password"], "new_password": new_password,

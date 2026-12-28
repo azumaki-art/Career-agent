@@ -8,7 +8,7 @@ from sqlalchemy.orm.exc import StaleDataError
 
 from app.core.security import hash_password, verify_password
 from app.models.user import User
-from app.schemas.user import PasswordChange, UserCreate, UserLogin, UserResponse
+from app.schemas.user import DisplayNameUpdate, PasswordChange, UserCreate, UserLogin, UserResponse
 from app.services.token_service import InvalidAccessTokenError, decode_access_token
 
 
@@ -75,6 +75,25 @@ async def change_password(db: AsyncSession, user: User, data: PasswordChange) ->
 
     user.password_hash = await asyncio.to_thread(hash_password, data.new_password)
     user.token_version += 1
+    await _commit_account_update(db)
+
+
+async def update_display_name(
+    db: AsyncSession, user: User, data: DisplayNameUpdate
+) -> UserResponse:
+    """登録時と同じ規則で検証済みの表示名を、本人のアカウントにだけ反映する。"""
+    if user.display_name == data.display_name:
+        return UserResponse.model_validate(user)
+
+    user.display_name = data.display_name
+    # commit で ORM 属性が期限切れになる設定でも、更新後の読み直しを不要にする。
+    response = UserResponse.model_validate(user)
+    await _commit_account_update(db)
+    return response
+
+
+async def _commit_account_update(db: AsyncSession) -> None:
+    """認証後に別の処理が JWT を失効させた場合は書き込まない。"""
     try:
         await db.commit()
     except StaleDataError as error:

@@ -2,7 +2,9 @@ from datetime import datetime
 from typing import Annotated
 from uuid import UUID
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, EmailStr, Field, field_validator
+from pydantic import (
+    AfterValidator, BaseModel, ConfigDict, EmailStr, Field, StringConstraints, field_validator,
+)
 
 
 def check_password_size(value: str) -> str:
@@ -12,6 +14,9 @@ def check_password_size(value: str) -> str:
 
 
 Password = Annotated[str, Field(min_length=1, repr=False), AfterValidator(check_password_size)]
+DisplayName = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100, pattern=r"^[^\x00]+$")
+]
 
 
 class PasswordChange(BaseModel):
@@ -33,12 +38,13 @@ class UserLogin(BaseModel):
 
 
 class UserCreate(UserLogin):
-    display_name: str = Field(min_length=1, max_length=100)
+    display_name: DisplayName
 
-    @field_validator("display_name", mode="before")
-    @classmethod
-    def strip_name(cls, value: object) -> object:
-        return value.strip() if isinstance(value, str) else value
+
+class DisplayNameUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    display_name: DisplayName
 
 
 class UserResponse(BaseModel):
