@@ -16,11 +16,18 @@ from app.services.user_service import (
     UserInactiveError,
     authenticate_user,
     change_password,
+    logout_all_sessions,
     register_user,
     update_display_name,
 )
 
 router = APIRouter(prefix="/auth")
+
+
+def _relogin_required() -> HTTPException:
+    return HTTPException(
+        401, "再度ログインしてください。", headers={"WWW-Authenticate": "Bearer"}
+    )
 
 
 @router.post("/register", response_model=UserResponse, status_code=201)
@@ -72,9 +79,7 @@ async def edit_display_name(
     try:
         return await update_display_name(db, user, data)
     except InvalidAccessTokenError:
-        raise HTTPException(
-            401, "再度ログインしてください。", headers={"WWW-Authenticate": "Bearer"}
-        ) from None
+        raise _relogin_required() from None
 
 
 @router.post("/password", status_code=204)
@@ -91,7 +96,18 @@ async def update_password(
     except PasswordReuseError:
         raise HTTPException(400, "現在と異なるパスワードを指定してください") from None
     except InvalidAccessTokenError:
-        raise HTTPException(
-            401, "再度ログインしてください。", headers={"WWW-Authenticate": "Bearer"}
-        ) from None
+        raise _relogin_required() from None
+    return Response(status_code=204, headers={"Cache-Control": "no-store"})
+
+
+@router.post("/logout-all", status_code=204)
+async def logout_all(
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    """現在の端末を含め、ログイン中の本人を全端末からログアウトさせる。"""
+    try:
+        await logout_all_sessions(db, user)
+    except InvalidAccessTokenError:
+        raise _relogin_required() from None
     return Response(status_code=204, headers={"Cache-Control": "no-store"})

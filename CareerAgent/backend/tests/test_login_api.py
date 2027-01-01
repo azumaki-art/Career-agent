@@ -1,5 +1,6 @@
 import os
 import secrets
+from datetime import UTC, datetime, timedelta
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 from uuid import UUID
@@ -13,8 +14,8 @@ from app.core.database import get_db
 from app.main import app
 from app.models.user import Base, User
 from app.schemas.user import DisplayNameUpdate, PasswordChange
-from app.services.token_service import InvalidAccessTokenError, decode_access_token
-from app.services.user_service import change_password, update_display_name
+from app.services.token_service import InvalidAccessTokenError, create_access_token, decode_access_token
+from app.services.user_service import change_password, logout_all_sessions, update_display_name
 
 
 class LoginTests(IsolatedAsyncioTestCase):
@@ -246,3 +247,76 @@ class LoginTests(IsolatedAsyncioTestCase):
                 await change_password(second, user2, PasswordChange(current_password=old, new_password="Lost2!"))
             self.assertFalse(second.in_transaction())
         self.assertEqual((await self.login(password="Won1!")).status_code, 200)
+
+    async def test_logout_all_only_revokes_current_accounts_existing_tokens(self):
+        pc = await self.auth_headers()
+        async with self.sessions.begin() as db:
+            owner = await db.get(User, UUID(self.user_id))
+            # 同じ秒に発行すると JWT が同一になるため、スマホの発行時刻をずらす。
+            with patch("app.services.token_service.datetime") as clock:
+                clock.now.return_value = datetime.now(UTC) - timedelta(minutes=1)
+                phone = {"Authorization": "Bearer " + create_access_token(owner)}
+            other = User(email="other@example.com", password_hash="test", display_name="other")
+            db.add(other)
+            await db.flush()
+            other_headers = {"Authorization": "Bearer " + create_access_token(other)}
+
+        self.assertNotEqual(pc, phone)
+        me = "/api/v1/auth/me"
+        self.assertEqual((await self.client.get(me, headers=phone)).status_code, 200)
+        url = "/api/v1/auth/logout-all"
+        response = await self.client.post(url, headers=pc)
+        self.assertEqual(response.status_code, 204)
+        self.assertEqual(response.content, b"")
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+        for headers in (pc, phone):
+            self.assertEqual((await self.client.get(me, headers=headers)).status_code, 401)
+        self.assertEqual((await self.client.get(me, headers=other_headers)).status_code, 200)
+
+        fresh = await self.auth_headers()
+        repeated = await self.client.post(url, headers=pc)
+        self.assertEqual(repeated.status_code, 401)
+        self.assertEqual((await self.client.get(me, headers=fresh)).status_code, 200)
+        async with self.sessions() as db:
+            self.assertEqual((await db.get(User, UUID(self.user_id))).token_version, 2)
+
+    async def test_logout_all_requires_authentication(self):
+        for headers in ({}, {"Authorization": "Bearer invalid"}):
+            response = await self.client.post("/api/v1/auth/logout-all", headers=headers)
+            self.assertEqual(response.status_code, 401)
+            self.assertEqual(response.headers["WWW-Authenticate"], "Bearer")
+        async with self.sessions() as db:
+            self.assertEqual((await db.get(User, UUID(self.user_id))).token_version, 1)
+
+    async def test_logout_all_conflict_after_authentication_returns_401(self):
+        headers = await self.auth_headers()
+
+        async def finish_another_logout_first(db, user):
+            # 同じ版で認証した2件のうち、別のセッションが先に確定する。
+            async with self.sessions() as other:
+                await logout_all_sessions(other, await other.get(User, user.id))
+            await logout_all_sessions(db, user)
+
+        with patch("app.api.auth.logout_all_sessions", finish_another_logout_first):
+            response = await self.client.post("/api/v1/auth/logout-all", headers=headers)
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.headers["WWW-Authenticate"], "Bearer")
+        async with self.sessions() as db:
+            self.assertEqual((await db.get(User, UUID(self.user_id))).token_version, 2)
+
+    async def test_logout_all_database_failure_preserves_session(self):
+        headers = await self.auth_headers()
+        async with self.sessions() as db:
+            user = await db.get(User, UUID(self.user_id))
+            failure = SQLAlchemyError("commit failed")
+
+            async def fail_after_flush():
+                await db.flush()
+                raise failure
+
+            with patch.object(db, "commit", side_effect=fail_after_flush):
+                with self.assertRaises(SQLAlchemyError) as caught:
+                    await logout_all_sessions(db, user)
+            self.assertIs(caught.exception, failure)
+            self.assertFalse(db.in_transaction())
+        self.assertEqual((await self.client.get("/api/v1/auth/me", headers=headers)).status_code, 200)

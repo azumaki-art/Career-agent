@@ -16,6 +16,7 @@ from alembic.config import Config
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select, text, update
 
+from app.api import auth
 from app.core.database import session_factory
 from app.main import app
 from app.models.user import User
@@ -87,6 +88,35 @@ def test_database():
             report("Stopped temporary container (--rm): " + name)
 
 
+async def login_and_check_user(client, email, password, uid):
+    login = await client.post("/api/v1/auth/login", data={"username": email, "password": password})
+    require(login.status_code == 200, "Login failed")
+    headers = {"Authorization": "Bearer " + login.json()["access_token"]}
+    me = await client.get("/api/v1/auth/me", headers=headers)
+    require(me.status_code == 200 and me.json()["id"] == uid, "Wrong current user")
+    return headers
+
+
+async def check_concurrent_logout(client, headers):
+    barrier = asyncio.Barrier(2)
+
+    async def concurrent_logout(db, user):
+        # 両方が同じ版で認証を済ませてから UPDATE を競合させる。
+        await barrier.wait()
+        await user_service.logout_all_sessions(db, user)
+
+    async with asyncio.timeout(30):
+        with patch.object(auth, "logout_all_sessions", concurrent_logout):
+            replies = await asyncio.gather(
+                client.post("/api/v1/auth/logout-all", headers=headers),
+                client.post("/api/v1/auth/logout-all", headers=headers),
+            )
+    codes = sorted(reply.status_code for reply in replies)
+    require(codes == [204, 401], f"Unexpected logout results: {codes}")
+    previous = await client.get("/api/v1/auth/me", headers=headers)
+    require(previous.status_code == 401, "Pre-logout token was not rejected")
+
+
 async def check_api(sessions):
     async with sessions() as db:
         row = (await db.execute(text(
@@ -125,13 +155,7 @@ async def check_api(sessions):
             require(count == 1, "Expected exactly one user")
         report("PASS concurrent registration: 201 + 409, one row")
 
-        login = await client.post("/api/v1/auth/login", data={
-            "username": form["email"], "password": form["password"],
-        })
-        require(login.status_code == 200, "Login failed")
-        headers = {"Authorization": "Bearer " + login.json()["access_token"]}
-        me = await client.get("/api/v1/auth/me", headers=headers)
-        require(me.status_code == 200 and me.json()["id"] == uid, "Wrong current user")
+        headers = await login_and_check_user(client, form["email"], form["password"], uid)
         report("PASS login and GET /me: 200")
 
         for name in ("　山田 太郎  ", "山田 太郎"):
@@ -152,14 +176,12 @@ async def check_api(sessions):
         require(changed.status_code == 204, "Password change failed")
         previous = await client.get("/api/v1/auth/me", headers=headers)
         require(previous.status_code == 401, "Pre-change token was not rejected")
-        login = await client.post("/api/v1/auth/login", data={
-            "username": form["email"], "password": new_password,
-        })
-        require(login.status_code == 200, "Login after password change failed")
-        headers = {"Authorization": "Bearer " + login.json()["access_token"]}
-        me = await client.get("/api/v1/auth/me", headers=headers)
-        require(me.status_code == 200 and me.json()["id"] == uid, "New token was not accepted")
+        headers = await login_and_check_user(client, form["email"], new_password, uid)
         report("PASS password change: 204, previous token: 401, new token: 200")
+
+        await check_concurrent_logout(client, headers)
+        headers = await login_and_check_user(client, form["email"], new_password, uid)
+        report("PASS concurrent logout-all: 204 + 401, previous token: 401, re-login: 200")
 
         async with sessions.begin() as db:
             await db.execute(update(User).where(User.id == UUID(uid)).values(is_active=False))

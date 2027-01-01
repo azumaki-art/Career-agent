@@ -78,6 +78,12 @@ async def change_password(db: AsyncSession, user: User, data: PasswordChange) ->
     await _commit_account_update(db)
 
 
+async def logout_all_sessions(db: AsyncSession, user: User) -> None:
+    """本人の発行済み JWT を、次の認証から全端末で拒否する。"""
+    user.token_version += 1
+    await _commit_account_update(db)
+
+
 async def update_display_name(
     db: AsyncSession, user: User, data: DisplayNameUpdate
 ) -> UserResponse:
